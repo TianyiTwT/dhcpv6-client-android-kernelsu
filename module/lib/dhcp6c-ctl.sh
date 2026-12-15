@@ -24,6 +24,16 @@ d6_ensure_dirs() {
 	mkdir -p "$DHCP6C_STATE" "$DHCP6C_LOGDIR"
 }
 
+d6_set_mode() {
+	d6_ensure_dirs
+	_tmp="$DHCP6C_MODE_FILE.tmp.$$"
+	printf '%s\n' "$1" >"$_tmp" 2>/dev/null && mv -f "$_tmp" "$DHCP6C_MODE_FILE" 2>/dev/null || rm -f "$_tmp"
+}
+
+d6_clear_ia() {
+	rm -f "$DHCP6C_IA_FILE" "$DHCP6C_IA_PRETTY"
+}
+
 # ── 互斥锁 ───────────────────────────────────────────────────────
 #
 # 为什么必须要有：启动/停止会被多个执行方同时触发 ——
@@ -47,13 +57,42 @@ d6_lock() {
 			mkdir "$D6_LOCK" 2>/dev/null
 			return 0
 		fi
-		sleep 0.1
+		d6_sleep_short
 	done
 	return 0
 }
 
 d6_unlock() {
 	rmdir "$D6_LOCK" 2>/dev/null
+	return 0
+}
+
+# ── 配置准备 ─────────────────────────────────────────────────────
+#
+# 若 dhcp6c.conf 里写的接口名与当前活动无线接口不一致（如换机、双卡/双 Wi-Fi、
+# 用户修改了 state/ifname），不覆盖用户的原配置文件，而是生成一份运行期副本
+# dhcp6c.run.conf 供本次启动使用。
+d6__prepare_conf() {
+	_target_if=$1
+	if [ ! -r "$DHCP6C_CONF" ] && [ -r "$DHCP6C_MODDIR/etc/dhcp6c.conf.in" ]; then
+		sed "s/__IFNAME__/$_target_if/" "$DHCP6C_MODDIR/etc/dhcp6c.conf.in" \
+			>"$DHCP6C_CONF" 2>/dev/null
+	fi
+	[ -r "$DHCP6C_CONF" ] || return 1
+
+	_conf_if=$(sed -n 's/^[[:space:]]*interface[[:space:]]\{1,\}\([^[:space:]{]*\).*/\1/p' \
+		"$DHCP6C_CONF" 2>/dev/null | head -n 1)
+	if [ -z "$_conf_if" ] || [ "$_conf_if" = "$_target_if" ]; then
+		printf '%s\n' "$DHCP6C_CONF"
+		return 0
+	fi
+
+	_tmp="$DHCP6C_RUN_CONF.tmp.$$"
+	sed "s/^\([[:space:]]*interface[[:space:]]\{1,\}\)$_conf_if\([[:space:]{]\)/\1$_target_if\2/" \
+		"$DHCP6C_CONF" >"$_tmp" 2>/dev/null || { rm -f "$_tmp"; return 1; }
+	mv -f "$_tmp" "$DHCP6C_RUN_CONF" 2>/dev/null || { rm -f "$_tmp"; return 1; }
+	d6_log "接口已适配：$_conf_if -> $_target_if（使用 $DHCP6C_RUN_CONF）"
+	printf '%s\n' "$DHCP6C_RUN_CONF"
 	return 0
 }
 
@@ -80,10 +119,6 @@ d6_unlock() {
 #
 # setsid 让 dhcp6c 脱离调用者的会话。它要长期活着，而调用者
 # （service.sh、WebUI 的一次 exec、本 ctl）随时会退出。
-#
-# stdin 接 /dev/null 是安全的：主循环只 select() 在 DHCPv6 socket 上，
-# 从不读 fd 0。早先「stdin EOF 会静默退出」的说法经读源码 + 真机实测
-# （</dev/null 跑满 25 秒进程健在）都不成立，已经作废。
 d6_start() {
 	d6_lock
 	d6__start
@@ -100,21 +135,30 @@ d6__start() {
 		d6_log "启动失败：$DHCP6C_BIN 不存在或不可执行"
 		return 1
 	fi
-	if [ ! -r "$DHCP6C_CONF" ]; then
-		d6_log "启动失败：找不到配置 $DHCP6C_CONF"
+
+	_if=$(d6_resolve_ifname)
+	if ! d6_iface_exists "$_if" || ! d6_iface_up "$_if"; then
+		d6_log "接口 $_if 未就绪，待 Wi-Fi 连接后由看门狗自动启动"
+		d6_set_mode idle
+		return 0
+	fi
+
+	_conf=$(d6__prepare_conf "$_if")
+	if [ -z "$_conf" ] || [ ! -r "$_conf" ]; then
+		d6_log "启动失败：找不到可用配置 $DHCP6C_CONF"
 		return 1
 	fi
 
 	d6_ensure_dirs
 	rm -f "$DHCP6C_PIDFILE"
 
-	setsid "$DHCP6C_BIN" -f -n -d -p "$DHCP6C_PIDFILE" -c "$DHCP6C_CONF" \
+	setsid "$DHCP6C_BIN" -f -n -d -p "$DHCP6C_PIDFILE" -c "$_conf" \
 		</dev/null >>"$DHCP6C_LOG" 2>&1 &
 
 	_i=0
 	while [ "$_i" -lt 50 ]; do
-		d6_is_running && { d6_log "dhcp6c 已启动 pid=$(d6_pid)"; return 0; }
-		sleep 0.1
+		d6_is_running && { d6_log "dhcp6c 已启动 pid=$(d6_pid) if=$_if"; return 0; }
+		d6_sleep_short
 		_i=$((_i + 1))
 	done
 
@@ -151,7 +195,7 @@ d6__stop() {
 		kill -USR1 "$_p" 2>/dev/null
 		_i=0
 		while [ "$_i" -lt 30 ] && [ -d "/proc/$_p" ]; do
-			sleep 0.1
+			d6_sleep_short
 			_i=$((_i + 1))
 		done
 		if [ -d "/proc/$_p" ]; then
@@ -193,7 +237,7 @@ d6__watchdog_start() {
 	_i=0
 	while [ "$_i" -lt 50 ]; do
 		d6_watchdog_running && return 0
-		sleep 0.1
+		d6_sleep_short
 		_i=$((_i + 1))
 	done
 	d6_log "watchdog 启动超时"
@@ -216,7 +260,7 @@ d6__watchdog_stop() {
 			kill -TERM "$_p" 2>/dev/null
 			_i=0
 			while [ "$_i" -lt 30 ] && [ -d "/proc/$_p" ]; do
-				sleep 0.1
+				d6_sleep_short
 				_i=$((_i + 1))
 			done
 			[ -d "/proc/$_p" ] && kill -KILL "$_p" 2>/dev/null
@@ -229,17 +273,19 @@ d6__watchdog_stop() {
 # ── 对外命令 ─────────────────────────────────────────────────────
 
 # 整套拉起：清暂停标志 -> 确保 watchdog 在跑 -> 立刻启动 dhcp6c。
-# watchdog 那边会先睡一个巡检周期才动手（见脚本里的说明），
-# 所以这里的 d6_start 是「快路径」，两者不会互相打断。
 d6_cmd_start() {
 	rm -f "$DHCP6C_PAUSED"
+	_if=$(d6_resolve_ifname)
+	if d6_iface_exists "$_if" && d6_iface_up "$_if"; then
+		d6_set_mode probing
+	else
+		d6_set_mode idle
+	fi
 	d6_watchdog_start
 	d6_start
 }
 
 # 暂停 dhcp6c 但保留 watchdog：它进入待命，不会把进程再拉起来。
-# 这样「用户手动停止」和「进程意外挂掉」两种情况就能区分开 ——
-# 后者需要自动恢复，前者不该被自动恢复。
 d6_cmd_pause() {
 	touch "$DHCP6C_PAUSED"
 	d6_stop
@@ -251,15 +297,7 @@ d6_cmd_stop() {
 }
 
 # 只停客户端：**不设「用户暂停」标志，也不动 watchdog**。
-#
-# 专门给 watchdog 内部用。它遇到的都是**暂时性**状况 —— 接口还没出现、
-# 模块被停用 —— 这些都必须能自动恢复，所以绝不能借用 cmd_stop：
-# cmd_stop 会 touch 暂停标志（于是 watchdog 下一拍进入待命、永不再拉起客户端）
-# 并且杀掉 watchdog 自己（于是连"待命"都没有了，直接消失）。
-#
-# 这就是「重启后客户端偶尔不自启、点一下『重启客户端』才好」的根因：
-# 开机时 Wi-Fi 往往还没起来，watchdog 第一拍就撞上「接口不存在」，
-# 一句 stop 把自己永久关掉了。
+# 专门给 watchdog 内部使用（接口未就绪 / 切到 SLAAC / 无 DHCPv6 待命 / 模块停用）。
 d6_cmd_hold() {
 	d6_stop
 }
@@ -267,6 +305,13 @@ d6_cmd_hold() {
 d6_cmd_restart() {
 	d6_stop
 	rm -f "$DHCP6C_PAUSED"
+	d6_clear_ia
+	_if=$(d6_resolve_ifname)
+	if d6_iface_exists "$_if" && d6_iface_up "$_if"; then
+		d6_set_mode probing
+	else
+		d6_set_mode idle
+	fi
 	d6_watchdog_start
 	d6_start
 }
@@ -275,8 +320,7 @@ d6_cmd_restart() {
 # 刻意用最简单的 key=value：在 shell 里手拼 JSON 太容易出转义问题，
 # 让上层自己解析反而更稳。
 d6_cmd_status() {
-	_if=$(cat "$DHCP6C_STATE/ifname" 2>/dev/null)
-	[ -n "$_if" ] || _if=$(d6_resolve_ifname)
+	_if=$(d6_resolve_ifname)
 
 	if d6_is_running; then
 		echo "RUNNING=1"
@@ -292,11 +336,15 @@ d6_cmd_status() {
 	if d6_iface_up "$_if"; then echo "IFACE_UP=1"; else echo "IFACE_UP=0"; fi
 	echo "GLOBAL6=$(d6_count_global_v6 "$_if")"
 
+	_ia_hex=$(d6_ia_addr 2>/dev/null)
+	echo "EXT_GLOBAL6=$(d6_count_external_v6 "$_if" "$_ia_hex")"
+	echo "NET_MODE=$(d6_net_mode 2>/dev/null)"
+
 	if d6_is_paused; then echo "PAUSED=1"; else echo "PAUSED=0"; fi
 	if d6_is_module_off; then echo "MODULE_OFF=1"; else echo "MODULE_OFF=0"; fi
 
 	echo "IA_ADDR=$(cat "$DHCP6C_IA_PRETTY" 2>/dev/null)"
-	echo "IA_ADDR_HEX=$(d6_ia_addr 2>/dev/null)"
+	echo "IA_ADDR_HEX=$_ia_hex"
 	echo "DNS=$(cat "$DHCP6C_DNS_FILE" 2>/dev/null)"
 	echo "BIN=$DHCP6C_BIN"
 	echo "CONF=$DHCP6C_CONF"
@@ -304,13 +352,8 @@ d6_cmd_status() {
 }
 
 # 刷新模块卡片上的简介（module.prop 的 description）。
-#
-# 单独立一个命令，而不是塞进 status 里顺手做：status 是只读查询，WebUI 每
-# 10 秒调一次，在只读路径上写文件是不该有的副作用。何况 WebUI 刷新得再勤
-# 也改不了「管理器要重新读 module.prop 才看得见」这件事，频率没意义。
 d6_cmd_desc() {
-	_if=$(cat "$DHCP6C_STATE/ifname" 2>/dev/null)
-	[ -n "$_if" ] || _if=$(d6_resolve_ifname)
+	_if=$(d6_resolve_ifname)
 	d6_desc_update "$(d6_status_short "$_if")"
 }
 

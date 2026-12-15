@@ -32,8 +32,12 @@ ifname=$(get IFNAME)
 iface_up=$(get IFACE_UP)
 ia=$(get IA_ADDR)
 g6=$(get GLOBAL6)
+ext6=$(get EXT_GLOBAL6)
+mode=$(get NET_MODE)
 paused=$(get PAUSED)
 off=$(get MODULE_OFF)
+
+case "$ext6" in ''|*[!0-9]*) ext6=0 ;; esac
 
 echo "DHCPv6 客户端"
 echo "──────────────"
@@ -64,6 +68,10 @@ fi
 
 if [ -n "$ia" ]; then
 	echo "IA_NA 地址：$ia"
+elif [ "$ext6" -gt 0 ]; then
+	echo "IPv6 模式：系统 / SLAAC（$ext6 个全局地址）"
+elif [ "$mode" = "no_iana" ]; then
+	echo "IPv6 模式：当前网络无 DHCPv6（已待命）"
 else
 	echo "IA_NA 地址：尚未取得"
 fi

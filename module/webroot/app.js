@@ -231,14 +231,19 @@ const ICON_OFF = '<svg width="34" height="34" viewBox="0 0 34 34" fill="none">'
    两处不一致的话，模块卡片上的简介和这个页面会各说各话。 */
 function renderStatus(st, addrs) {
 	const ifname = st.IFNAME || '';
-	const iaHex = (st.IA_ADDR_HEX || '').toLowerCase();
+	const iaSet = new Set(
+		(st.IA_ADDR_HEX || '').toLowerCase().trim().split(/\s+/).filter(Boolean)
+	);
 	const mine = addrs.filter(a => a.ifname === ifname && a.v6);
-	const hasOwn = !!iaHex && mine.some(a => hex32(a.addr) === iaHex);
+	const hasOwn = iaSet.size > 0 && mine.some(a => iaSet.has(hex32(a.addr)));
+	const hasExtGlobal = mine.some(a => a.scope === 'global' && !iaSet.has(hex32(a.addr)))
+		|| Number(st.EXT_GLOBAL6) > 0;
 
 	const running = st.RUNNING === '1';
 	const paused = st.PAUSED === '1';
 	const off = st.MODULE_OFF === '1';
 	const up = st.IFACE_UP === '1';
+	const mode = st.NET_MODE || '';
 
 	let kind, title, sub;
 	if (off) {
@@ -248,9 +253,21 @@ function renderStatus(st, addrs) {
 	} else if (!up) {
 		kind = 'warn'; title = '未连接 Wi-Fi'; sub = (ifname || '无线接口') + ' 未就绪';
 	} else if (hasOwn) {
-		kind = 'ok'; title = '已获取 IPv6 地址'; sub = ifname + ' · 运行中';
+		kind = 'ok';
+		title = '已获取 IPv6 地址';
+		sub = ifname + (hasExtGlobal ? ' · DHCPv6 + SLAAC' : ' · 运行中');
+	} else if (hasExtGlobal && (!running || mode === 'slaac')) {
+		kind = 'ok';
+		title = '已获取 IPv6 地址';
+		sub = ifname + ' · 系统 / SLAAC';
 	} else if (running) {
-		kind = 'warn'; title = '正在获取 IPv6 地址'; sub = ifname + ' · 等待服务器应答';
+		kind = 'warn';
+		title = '正在获取 IPv6 地址';
+		sub = ifname + ' · 正在探测 DHCPv6';
+	} else if (mode === 'no_iana') {
+		kind = 'warn';
+		title = '当前网络无 DHCPv6';
+		sub = ifname + ' · 待命（切网自动重试）';
 	} else {
 		kind = 'off'; title = '客户端未运行'; sub = '点下面的「重启客户端」';
 	}
@@ -260,7 +277,7 @@ function renderStatus(st, addrs) {
 	el.statusSub.textContent = sub;
 	el.statusIcon.innerHTML = kind === 'ok' ? ICON_OK : kind === 'warn' ? ICON_WARN : ICON_OFF;
 
-	return { ifname, running, paused, hasOwn, v6: mine };
+	return { ifname, running, paused, hasOwn, hasExtGlobal, iaSet, mode, v6: mine };
 }
 
 /* ── 渲染地址列表 ─────────────────────────────────────────────── */
@@ -275,7 +292,7 @@ function tag(text, own) {
 const SCOPE_LABEL = { global: '全局', link: '链路本地', host: '本机', nowhere: '未指定' };
 const scopeRank = s => (s === 'global' ? 0 : s === 'link' ? 1 : s === 'host' ? 2 : 3);
 
-function renderList(container, items, iaHex) {
+function renderList(container, items, iaSet) {
 	container.textContent = '';
 
 	if (!items.length) {
@@ -289,7 +306,7 @@ function renderList(container, items, iaHex) {
 	items.sort((a, b) => scopeRank(a.scope) - scopeRank(b.scope) || a.addr.localeCompare(b.addr));
 
 	for (const it of items) {
-		const own = it.v6 && iaHex && hex32(it.addr) === iaHex;
+		const own = it.v6 && !!iaSet && iaSet.size > 0 && iaSet.has(hex32(it.addr));
 
 		const row = document.createElement('div');
 		row.className = own ? 'row row-own' : 'row';
@@ -353,13 +370,17 @@ async function load() {
 	const view = renderStatus(st, all);
 	const ifname = view.ifname;
 
-	renderList(el.card6, all.filter(a => a.ifname === ifname && a.v6), (st.IA_ADDR_HEX || '').toLowerCase());
-	renderList(el.card4, all.filter(a => a.ifname === ifname && !a.v6), '');
+	renderList(el.card6, all.filter(a => a.ifname === ifname && a.v6), view.iaSet);
+	renderList(el.card4, all.filter(a => a.ifname === ifname && !a.v6), null);
 
 	if (view.running && !view.hasOwn) {
-		el.footnote.textContent =
-			'还没有拿到全局 IPv6 地址。可能是网络不提供 DHCPv6 有状态地址分配（IA_NA），'
-			+ '也可能客户端还没完成握手。';
+		el.footnote.textContent = view.hasExtGlobal
+			? '接口已通过系统 / SLAAC 获得全局 IPv6 地址，客户端仍在探测是否提供 DHCPv6（IA_NA）。'
+			: '还没有拿到全局 IPv6 地址。正在探测 DHCPv6（IA_NA），若当前网络不支持将自动转为待命。';
+	} else if (!view.hasOwn && view.hasExtGlobal) {
+		el.footnote.textContent = '当前网络已通过系统 / SLAAC 获得全局 IPv6 地址，本模块已待命。';
+	} else if (!view.hasOwn && view.mode === 'no_iana') {
+		el.footnote.textContent = '当前网络不提供 DHCPv6 有状态地址分配（IA_NA），客户端已待命，切网后自动重试。';
 	} else {
 		el.footnote.textContent = '';
 	}

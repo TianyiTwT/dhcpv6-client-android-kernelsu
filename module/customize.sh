@@ -46,17 +46,19 @@ fi
 if [ -r "$PREFIX/dhcp6c.conf" ]; then
 	ui_print "- 已存在 dhcp6c.conf，保留原文件不覆盖"
 else
-	# 挑无线接口：优先 operstate=up 的
+	# 挑无线接口：跳过 P2P/Aware/AP/虚拟接口，优先 operstate=up 的（wlan0 最优先）
 	ifname=
 	for d in /sys/class/net/*/wireless; do
 		[ -e "$d" ] || continue
 		i=${d%/wireless}
 		i=${i##*/}
-		case "$i" in p2p0|wifi-aware0) continue ;; esac
+		case "$i" in
+			p2p*|wifi-aware*|aware*|nan*|ap[0-9]*|softap*|swlan*|dummy*) continue ;;
+		esac
 		[ -n "$ifname" ] || ifname=$i
 		if [ "$(cat "/sys/class/net/$i/operstate" 2>/dev/null)" = up ]; then
 			ifname=$i
-			break
+			[ "$i" = "wlan0" ] && break
 		fi
 	done
 	[ -n "$ifname" ] || ifname=wlan0

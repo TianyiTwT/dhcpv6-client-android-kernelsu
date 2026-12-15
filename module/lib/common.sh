@@ -6,6 +6,9 @@
 #   * 不依赖 set -e
 #   * 只定义变量和函数，不产生副作用
 
+PATH="/data/adb/ksu/bin:/data/adb/ap/bin:/data/adb/magisk:/system/bin:/vendor/bin:/sbin:$PATH"
+export PATH
+
 # ---------------------------------------------------------------- 路径
 #
 # 运行期文件（配置、DUID、日志、状态）统一放在 /data/adb/dhcp6c。
@@ -22,11 +25,13 @@ DHCP6C_SCRIPT=$DHCP6C_PREFIX/dhcp6c-script
 DHCP6C_STATE=$DHCP6C_PREFIX/state
 DHCP6C_LOGDIR=$DHCP6C_PREFIX/log
 
-DHCP6C_IA_FILE=$DHCP6C_STATE/ia_na.addr   # 上一次拿到的 IA_NA 地址（32 位十六进制）
+DHCP6C_IA_FILE=$DHCP6C_STATE/ia_na.addr   # 上一次拿到的 IA_NA 地址（32 位十六进制，空格分隔）
 DHCP6C_IA_PRETTY=$DHCP6C_STATE/ia_na.text # 同一地址的冒号写法，供 WebUI 直接显示
 DHCP6C_PAUSED=$DHCP6C_STATE/paused        # 存在即表示用户手动暂停
 DHCP6C_DNS_FILE=$DHCP6C_STATE/dns.servers # 服务端下发的 DNS（本期只记录，不启用）
 DHCP6C_WD_PID=$DHCP6C_STATE/watchdog.pid
+DHCP6C_MODE_FILE=$DHCP6C_STATE/net.mode   # idle | probing | dhcpv6 | slaac | no_iana
+DHCP6C_RUN_CONF=$DHCP6C_STATE/dhcp6c.run.conf
 
 DHCP6C_LOG=$DHCP6C_LOGDIR/dhcp6c.log        # dhcp6c 自身的 stdout/stderr
 DHCP6C_WD_LOG=$DHCP6C_LOGDIR/watchdog.log   # watchdog 与 ctl 的运行日志
@@ -53,6 +58,10 @@ d6_moddir() {
 DHCP6C_MODDIR=$(d6_moddir)
 DHCP6C_BIN=$DHCP6C_MODDIR/bin/dhcp6c
 
+d6_sleep_short() {
+	sleep 0.1 2>/dev/null || sleep 1
+}
+
 # ---------------------------------------------------------------- 日志
 d6_log() {
 	printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" "$*" >>"$DHCP6C_WD_LOG"
@@ -60,42 +69,53 @@ d6_log() {
 
 # ---------------------------------------------------------------- 接口探测
 
+# 排除辅助/虚拟无线接口（P2P、Wi-Fi Aware、热点 AP、虚拟占位接口）
+d6_is_ignored_wifi() {
+	case "$1" in
+		p2p*|wifi-aware*|aware*|nan*|ap[0-9]*|softap*|swlan*|dummy*) return 0 ;;
+	esac
+	return 1
+}
+
 # 目标接口名。优先级：
 #   1. state/ifname（由 WebUI 或用户显式指定）
-#   2. dhcp6c.conf 里的 interface 语句
-#   3. 自动探测：无线接口，优先 operstate=up 的
-#   4. 兜底 wlan0
-# 只在启动时调用一次；无线接口名在会话期间不会变。
+#   2. 扫描当前实际 operstate=up 的主站无线接口（wlan0 优先）
+#   3. dhcp6c.conf 里配置的 interface（若在当前设备上存在）
+#   4. 扫描到的第一个主站无线接口
+#   5. 兜底 wlan0
 d6_resolve_ifname() {
 	if [ -r "$DHCP6C_STATE/ifname" ]; then
 		_n=$(cat "$DHCP6C_STATE/ifname" 2>/dev/null)
 		[ -n "$_n" ] && { printf '%s\n' "$_n"; return 0; }
 	fi
 
+	_any=
+	_up=
+	for _d in /sys/class/net/*/wireless; do
+		[ -e "$_d" ] || continue
+		_i=${_d%/wireless}
+		_i=${_i##*/}
+		d6_is_ignored_wifi "$_i" && continue
+		[ -n "$_any" ] || _any=$_i
+		if [ "$(cat "/sys/class/net/$_i/operstate" 2>/dev/null)" = up ]; then
+			if [ "$_i" = "wlan0" ]; then
+				printf '%s\n' "$_i"
+				return 0
+			fi
+			[ -n "$_up" ] || _up=$_i
+		fi
+	done
+	[ -n "$_up" ] && { printf '%s\n' "$_up"; return 0; }
+
 	if [ -r "$DHCP6C_CONF" ]; then
 		_n=$(sed -n 's/^[[:space:]]*interface[[:space:]]\{1,\}\([^[:space:]{]*\).*/\1/p' \
 			"$DHCP6C_CONF" 2>/dev/null | head -n 1)
-		# 配置里写的接口若在当前设备上不存在，就不要信它 ——
-		# 同一个配置可能被复制到别的机型上，那边接口名未必相同。
 		if [ -n "$_n" ] && [ -e "/sys/class/net/$_n" ]; then
 			printf '%s\n' "$_n"
 			return 0
 		fi
 	fi
 
-	_any=
-	for _d in /sys/class/net/*/wireless; do
-		[ -e "$_d" ] || continue
-		_i=${_d%/wireless}
-		_i=${_i##*/}
-		# p2p0 / wifi-aware0 也是无线接口，但不是上网站，排除
-		case "$_i" in p2p0|wifi-aware0) continue ;; esac
-		[ -n "$_any" ] || _any=$_i
-		if [ "$(cat "/sys/class/net/$_i/operstate" 2>/dev/null)" = up ]; then
-			printf '%s\n' "$_i"
-			return 0
-		fi
-	done
 	[ -n "$_any" ] && { printf '%s\n' "$_any"; return 0; }
 
 	printf '%s\n' wlan0
@@ -106,7 +126,17 @@ d6_iface_exists() {
 }
 
 d6_iface_up() {
-	[ "$(cat "/sys/class/net/$1/operstate" 2>/dev/null)" = up ]
+	[ -n "$1" ] && [ "$(cat "/sys/class/net/$1/operstate" 2>/dev/null)" = up ]
+}
+
+# 接口上是否已经就绪链路本地地址（scope=20）。
+# 刚连上 Wi-Fi 时 fe80:: 可能还在做 DAD，未就绪前 afpkt_send 会取不到源地址。
+d6_iface_has_linklocal() {
+	[ -r /proc/net/if_inet6 ] || return 1
+	while read -r _a _i _p _s _f _dev; do
+		[ "$_dev" = "$1" ] && [ "$_s" = "20" ] && return 0
+	done < /proc/net/if_inet6
+	return 1
 }
 
 # d6_iface_has_addr <ifname> <32位小写十六进制>
@@ -121,6 +151,21 @@ d6_iface_has_addr() {
 	return 1
 }
 
+# d6_iface_has_any_ia <ifname> "<空格分隔的32位hex列表>"
+d6_iface_has_any_ia() {
+	_if=$1
+	_list=$2
+	[ -n "$_list" ] || return 1
+	[ -r /proc/net/if_inet6 ] || return 1
+	while read -r _a _i _p _s _f _dev; do
+		[ "$_dev" = "$_if" ] || continue
+		for _h in $_list; do
+			[ "$_a" = "$_h" ] && return 0
+		done
+	done < /proc/net/if_inet6
+	return 1
+}
+
 # 接口上全局 IPv6 地址（scope=00）的条数。仅用于诊断展示。
 d6_count_global_v6() {
 	_n=0
@@ -130,6 +175,46 @@ d6_count_global_v6() {
 		[ "$_s" = "00" ] && _n=$((_n + 1))
 	done < /proc/net/if_inet6
 	printf '%s\n' "$_n"
+}
+
+# 统计接口上「非本模块获取」的全局 IPv6 地址条数（例如 SLAAC / DHCPv6-PD / 原生地址）。
+# 用法：d6_count_external_v6 <ifname> "<ia_hex_list>"
+d6_count_external_v6() {
+	_if=$1
+	_list=$2
+	_n=0
+	[ -r /proc/net/if_inet6 ] || { printf '0\n'; return 0; }
+	while read -r _a _i _p _s _f _dev; do
+		[ "$_dev" = "$_if" ] && [ "$_s" = "00" ] || continue
+		_mine=0
+		for _h in $_list; do
+			if [ "$_a" = "$_h" ]; then
+				_mine=1
+				break
+			fi
+		done
+		[ "$_mine" = 0 ] && _n=$((_n + 1))
+	done < /proc/net/if_inet6
+	printf '%s\n' "$_n"
+}
+
+# 链路指纹（零 fork）：用于识别跨 Wi-Fi 热切换或重连事件
+d6_link_sig() {
+	_if=$1
+	_cc=0
+	_idx=0
+	_mac=0
+	[ -r "/sys/class/net/$_if/carrier_changes" ] && IFS= read -r _cc < "/sys/class/net/$_if/carrier_changes" 2>/dev/null
+	[ -r "/sys/class/net/$_if/ifindex" ] && IFS= read -r _idx < "/sys/class/net/$_if/ifindex" 2>/dev/null
+	[ -r "/sys/class/net/$_if/address" ] && IFS= read -r _mac < "/sys/class/net/$_if/address" 2>/dev/null
+	printf '%s:%s:%s\n' "${_cc:-0}" "${_idx:-0}" "${_mac:-0}"
+}
+
+d6_net_mode() {
+	[ -r "$DHCP6C_MODE_FILE" ] || return 1
+	IFS= read -r _m < "$DHCP6C_MODE_FILE" 2>/dev/null
+	[ -n "$_m" ] || return 1
+	printf '%s\n' "$_m"
 }
 
 # ---------------------------------------------------------------- 进程状态
@@ -166,7 +251,7 @@ d6_is_module_off() {
 	[ -e "$DHCP6C_MODDIR/disable" ] || [ -e "$DHCP6C_MODDIR/remove" ]
 }
 
-# 上一次拿到的 IA_NA 地址（32 位十六进制）。没有则返回非零。
+# 上一次拿到的 IA_NA 地址（32 位十六进制，空格分隔）。没有则返回非零。
 d6_ia_addr() {
 	[ -r "$DHCP6C_IA_FILE" ] || return 1
 	_a=$(cat "$DHCP6C_IA_FILE" 2>/dev/null)
@@ -210,16 +295,27 @@ d6_status_short() {
 		return 0
 	fi
 
-	# 注意判据是「同一个地址还在接口上」，与 watchdog 的重启判据一致：
-	# 只要接口上有别的全局地址（比如运营商 RA 给的），也不算我们拿到了。
+	# 本模块 IA_NA 地址仍在接口上
 	_e=$(d6_ia_addr 2>/dev/null)
-	if [ -n "$_e" ] && d6_iface_has_addr "$_sif" "$_e"; then
+	if [ -n "$_e" ] && d6_iface_has_any_ia "$_sif" "$_e"; then
 		printf '已获取 IPv6 地址'
 		return 0
 	fi
 
+	# 网络已有 SLAAC / 原生全局 IPv6（且非本模块正在探测或已判定为 slaac）
+	_ext=$(d6_count_external_v6 "$_sif" "$_e")
+	_mode=$(d6_net_mode 2>/dev/null)
+	if [ "$_ext" -gt 0 ]; then
+		if [ "$_mode" = "slaac" ] || ! d6_is_running; then
+			printf '已获取 IPv6（SLAAC）'
+			return 0
+		fi
+	fi
+
 	if d6_is_running; then
 		printf '正在获取 IPv6 地址'
+	elif [ "$_mode" = "no_iana" ]; then
+		printf '当前网络无 DHCPv6'
 	else
 		printf '客户端未运行'
 	fi

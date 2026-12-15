@@ -20,13 +20,14 @@ Solicit → Advertise → Request → Reply
 
 ## 特性
 
-- 标准四步握手，取回 `/128` 有状态地址
+- 标准四步握手，取回 `/128` 有状态地址（支持多个 IA_NA 地址）
 - 地址稳定：DUID 与固定 IAID 落盘，重启后取回同一地址
-- 地址被外部清除后 1～2 秒内自动恢复
+- 地址被外部清除后自动恢复；支持切网、断网待命与多网络状态收敛（`dhcpv6` / `slaac` / `no_iana` / `probing` / `idle`）
+- 仅提供 SLAAC 或无 DHCPv6 的网络自动挂起 `dhcp6c`，避免无谓重传与唤醒
 - 空载零唤醒：BPF 过滤器收窄到只放行 DHCPv6 帧
-- 开机自启；接口出现、地址丢失、进程退出均自动收敛
+- 开机自启；接口出现、链路切换、地址丢失、进程退出均自动收敛
 - 模块卡片实时显示当前状态（依据 `module.prop`，不依赖管理器专有接口）
-- WebUI 显示接口地址，并标出哪一个是本模块取得的
+- WebUI 显示接口地址，并标出哪一个是本模块取得的（支持区分 DHCPv6 与系统 / SLAAC）
 
 ## 环境要求
 
@@ -178,9 +179,11 @@ sh build.sh --install               # 打包后用 adb + ksud 装到设备
 ├── dhcp6c.pid
 ├── log/{dhcp6c,watchdog,script}.log
 └── state/
-    ├── ia_na.addr       # 最近一次取得的地址（32 位十六进制）
+    ├── dhcp6c.run.conf  # 接口名与配置不一致时生成的运行期适配副本
+    ├── ia_na.addr       # 最近一次取得的地址（32 位十六进制，空格分隔多地址）
     ├── ia_na.text       # 同一地址的冒号写法
     ├── ifname           # 目标接口（可选，未设置则自动探测）
+    ├── net.mode         # 网络探测状态（idle / probing / dhcpv6 / slaac / no_iana）
     ├── paused           # 存在即表示用户手动暂停
     └── watchdog.pid
 ```
