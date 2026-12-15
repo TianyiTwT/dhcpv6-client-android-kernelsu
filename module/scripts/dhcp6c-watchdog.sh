@@ -48,7 +48,7 @@ MODDIR=${MODDIR:-${_self%/*/*}}
 
 CTL="$DHCP6C_MODDIR/lib/dhcp6c-ctl.sh"
 
-mkdir -p "$DHCP6C_STATE" "$DHCP6C_LOGDIR"
+mkdir -p "$DHCP6C_STATE" "$DHCP6C_IFDIR" "$DHCP6C_LOGDIR"
 printf '%s\n' "$$" > "$DHCP6C_WD_PID"
 
 # 收到 TERM 时把 pid 文件收干净，免得下次启动误判「已有实例在跑」。
@@ -58,23 +58,72 @@ interval=5              # 正常巡检间隔（秒）
 probe_slaac_ticks=4     # 已有外部 IPv6 时，探测 20s 无 IA_NA 则转 slaac 待命
 probe_none_ticks=6      # 无任何全局 IPv6 时，探测 30s 无 IA_NA 则转 no_iana 待命
 reprobe_none_ticks=60   # no_iana 模式下每 5 分钟（60 拍）复探一次
-backoff_base=5          # dhcpv6 会话地址丢失后的退避基数
-backoff_cap=30          # 退避上限（5, 10, 20, 30）
 
-fail=0
-probe_ticks=0
-idle_ticks=0
-idle_stopped=0
 standby_logged=0
 rotate_tick=0
-last_sig=""
 
-ifname=$(d6_resolve_ifname)
-d6_log "watchdog 启动 pid=$$，目标接口 $ifname"
+d6_log "watchdog 启动 pid=$$，当前候选接口：$(d6_list_ifaces)"
+
+wd_write_atomic() {
+	_w_target=$1
+	_w_val=$2
+	_w_tmp="$_w_target.tmp.$$"
+	printf '%s\n' "$_w_val" >"$_w_tmp" 2>/dev/null && mv -f "$_w_tmp" "$_w_target" 2>/dev/null || rm -f "$_w_tmp"
+}
 
 wd_set_mode() {
-	_tmp="$DHCP6C_MODE_FILE.tmp.$$"
-	printf '%s\n' "$1" >"$_tmp" 2>/dev/null && mv -f "$_tmp" "$DHCP6C_MODE_FILE" 2>/dev/null || rm -f "$_tmp"
+	_w_if=$1
+	_w_m=$2
+	mkdir -p "$DHCP6C_IFDIR/$_w_if"
+	wd_write_atomic "$DHCP6C_IFDIR/$_w_if/net.mode" "$_w_m"
+	if [ "$_w_if" = "wlan0" ]; then
+		wd_write_atomic "$DHCP6C_MODE_FILE" "$_w_m"
+	fi
+}
+
+wd_clear_ia() {
+	_w_cif=$1
+	rm -f "$DHCP6C_IFDIR/$_w_cif/ia_na.addr" "$DHCP6C_IFDIR/$_w_cif/ia_na.text"
+	if [ "$_w_cif" = "wlan0" ]; then
+		rm -f "$DHCP6C_IA_FILE" "$DHCP6C_IA_PRETTY"
+	fi
+}
+
+wd_read_state() {
+	_w_sf="$DHCP6C_IFDIR/$1/wd.state"
+	fail=0
+	probe_ticks=0
+	idle_ticks=0
+	cooldown=0
+	idle_stopped=0
+	[ -r "$_w_sf" ] || return 0
+	read -r _w_f _w_p _w_i _w_c _w_s <"$_w_sf" 2>/dev/null || return 0
+	case "$_w_f" in ''|*[!0-9]*) _w_f=0 ;; esac
+	case "$_w_p" in ''|*[!0-9]*) _w_p=0 ;; esac
+	case "$_w_i" in ''|*[!0-9]*) _w_i=0 ;; esac
+	case "$_w_c" in ''|*[!0-9]*) _w_c=0 ;; esac
+	case "$_w_s" in ''|*[!0-9]*) _w_s=0 ;; esac
+	fail=$_w_f
+	probe_ticks=$_w_p
+	idle_ticks=$_w_i
+	cooldown=$_w_c
+	idle_stopped=$_w_s
+}
+
+wd_save_state() {
+	mkdir -p "$DHCP6C_IFDIR/$1"
+	wd_write_atomic "$DHCP6C_IFDIR/$1/wd.state" "$2 $3 $4 $5 $6"
+}
+
+wd_mark_idle() {
+	_w_mif=$1
+	d6_log "接口 $_w_mif 不可用或未连接，停掉 dhcp6c 进入待命"
+	# ⚠️ 这里必须用 hold，不能用 stop（详见顶部注释与 docs/design.md）。
+	"$CTL" hold "$_w_mif" >/dev/null 2>&1
+	wd_clear_ia "$_w_mif"
+	wd_set_mode "$_w_mif" idle
+	wd_save_state "$_w_mif" 0 0 0 0 1
+	rm -f "$DHCP6C_IFDIR/$_w_mif/link.sig"
 }
 
 # 日志轮转：只在超过阈值时动手，避免长跑之后文件无限膨胀。
@@ -101,17 +150,16 @@ sleep "$interval"
 while :; do
 	# ── 刷新模块卡片上的简介（module.prop 的 description）
 	#
-	# 放在最前面，是为了「暂停 / 已停用 / 没连 Wi-Fi」这些状态也能被写出去：
+	# 放在最前面，是为了「暂停 / 已停用 / 未连接」这些状态也能被写出去：
 	# 下面几个分支都会 continue，放到后面就漏了。
 	# 状态没变时 d6_desc_update() 只读一次文件、不写，所以每拍都调无所谓。
-	d6_desc_update "$(d6_status_short "$ifname")"
+	d6_desc_update "$(d6_status_short)"
 
 	# ── 模块被停用 / 待卸载：收工
 	if d6_is_module_off; then
 		d6_log "模块已停用或待卸载，watchdog 退出"
 		# 用 hold 而不是 stop：stop 会写下「用户暂停」标志，那个标志是持久化的，
-		# 以后模块被重新启用、重启开机时 watchdog 会因此永远待命 —— 明明是
-		# 「模块被停用」，却留下一个「用户主动暂停」的假象，非常难查。
+		# 以后模块被重新启用、重启开机时 watchdog 会因此永远待命。
 		"$CTL" hold >/dev/null 2>&1
 		rm -f "$DHCP6C_WD_PID"
 		exit 0
@@ -119,9 +167,6 @@ while :; do
 
 	# ── 用户手动暂停：待命，不反复去停 dhcp6c
 	if d6_is_paused; then
-		# 只在进入待命的那一刻记一行。这里是静默分支，不记的话日志上分不清
-		# 「watchdog 活着但什么都不做」和「watchdog 已经死了」——
-		# 排查「重启后客户端不自启」时就卡在这个区别上。
 		if [ "$standby_logged" != 1 ]; then
 			d6_log "处于暂停状态，watchdog 待命（点『重启客户端』可恢复）"
 			standby_logged=1
@@ -131,145 +176,167 @@ while :; do
 	fi
 	standby_logged=0
 
-	# ── 接口不存在或尚未 UP（切流量 / 关 Wi-Fi / 启动早期）：停掉客户端等待
-	if ! d6_iface_exists "$ifname" || ! d6_iface_up "$ifname"; then
-		if [ "$idle_stopped" != 1 ]; then
-			d6_log "接口 $ifname 不可用或未连接，停掉 dhcp6c 进入待命"
-			# ⚠️ 这里必须用 hold，不能用 stop。
-			# stop = 写下「用户暂停」标志 + 杀掉本 watchdog 自己：前者会让
-			# 下一拍进入永久待命（且标志持久化，之后每次开机都不启动），
-			# 后者让连待命都没有。开机时 Wi-Fi 往往还没起来，这条分支
-			# 正是「有时候重启后要手动点一下」的现场。
-			"$CTL" hold >/dev/null 2>&1
-			rm -f "$DHCP6C_IA_FILE" "$DHCP6C_IA_PRETTY"
-			wd_set_mode idle
+	ifaces=$(d6_list_ifaces)
+
+	# ── 清理已拔出或已 down 的已有接口目录
+	for _wd_d in "$DHCP6C_IFDIR"/*; do
+		[ -d "$_wd_d" ] || continue
+		_wd_if=${_wd_d##*/}
+		_wd_in_list=0
+		case " $ifaces " in
+			*" $_wd_if "*) _wd_in_list=1 ;;
+		esac
+		if [ ! -e "/sys/class/net/$_wd_if" ] && [ "$_wd_in_list" = 0 ] && ! d6_is_running "$_wd_if"; then
+			"$CTL" hold "$_wd_if" >/dev/null 2>&1
+			rm -rf "$_wd_d"
+			continue
+		fi
+		if ! d6_iface_exists "$_wd_if" || ! d6_iface_up "$_wd_if"; then
+			wd_read_state "$_wd_if"
+			[ "$idle_stopped" != 1 ] && wd_mark_idle "$_wd_if"
+		fi
+	done
+
+	# ── 逐接口并发执行独立状态机（不阻塞主循环）
+	for _wd_if in $ifaces; do
+		if ! d6_iface_exists "$_wd_if" || ! d6_iface_up "$_wd_if"; then
+			mkdir -p "$DHCP6C_IFDIR/$_wd_if"
+			wd_read_state "$_wd_if"
+			[ "$idle_stopped" != 1 ] && wd_mark_idle "$_wd_if"
+			continue
+		fi
+
+		mkdir -p "$DHCP6C_IFDIR/$_wd_if"
+		wd_read_state "$_wd_if"
+		last_sig=$(cat "$DHCP6C_IFDIR/$_wd_if/link.sig" 2>/dev/null)
+
+		if [ "$idle_stopped" = 1 ]; then
+			d6_log "接口 $_wd_if 已就绪，恢复探测"
+			wd_set_mode "$_wd_if" probing
 			fail=0
 			probe_ticks=0
 			idle_ticks=0
-			last_sig=""
-			idle_stopped=1
+			cooldown=0
+			idle_stopped=0
 		fi
-		# 接口名有可能变（换网卡、热插拔），顺手重新解析一次
-		_newif=$(d6_resolve_ifname)
-		[ -n "$_newif" ] && ifname=$_newif
-		sleep "$interval"
-		continue
-	fi
-	if [ "$idle_stopped" = 1 ]; then
-		d6_log "接口 $ifname 已就绪，恢复探测"
-		idle_stopped=0
-		wd_set_mode probing
-		probe_ticks=0
-		fail=0
-	fi
 
-	# ── 等待链路本地地址（fe80::）完成 DAD
-	if ! d6_iface_has_linklocal "$ifname"; then
-		sleep 2
-		continue
-	fi
+		# 等待链路本地地址（fe80::）完成 DAD
+		if ! d6_iface_has_linklocal "$_wd_if"; then
+			wd_save_state "$_wd_if" "$fail" "$probe_ticks" "$idle_ticks" "$cooldown" "$idle_stopped"
+			continue
+		fi
 
-	# ── 直接切 Wi-Fi / 链路变更检测
-	cur_sig=$(d6_link_sig "$ifname")
-	if [ -n "$last_sig" ] && [ "$cur_sig" != "$last_sig" ]; then
-		d6_log "检测到链路变化（$last_sig -> $cur_sig），重新探测 DHCPv6"
-		rm -f "$DHCP6C_IA_FILE" "$DHCP6C_IA_PRETTY"
-		wd_set_mode probing
-		fail=0
-		probe_ticks=0
-		idle_ticks=0
-		"$CTL" restart >/dev/null 2>&1
-	fi
-	last_sig=$cur_sig
+		# 链路变更检测（热切换 / 重连）
+		cur_sig=$(d6_link_sig "$_wd_if")
+		if [ -n "$last_sig" ] && [ "$cur_sig" != "$last_sig" ]; then
+			d6_log "接口 $_wd_if 检测到链路变化（$last_sig -> $cur_sig），重新探测 DHCPv6"
+			wd_clear_ia "$_wd_if"
+			wd_set_mode "$_wd_if" probing
+			fail=0
+			probe_ticks=0
+			idle_ticks=0
+			cooldown=0
+			"$CTL" restart "$_wd_if" >/dev/null 2>&1
+		fi
+		last_sig=$cur_sig
+
+		# ── 接口独立状态机
+		mode=$(d6_net_mode "$_wd_if" 2>/dev/null)
+		ia=$(d6_ia_addr "$_wd_if" 2>/dev/null)
+		ext_v6=$(d6_count_external_v6 "$_wd_if" "$ia")
+
+		if [ -n "$ia" ] && d6_iface_has_any_ia "$_wd_if" "$ia"; then
+			# A. 本模块 IA_NA 地址仍在接口上
+			[ "$mode" != "dhcpv6" ] && wd_set_mode "$_wd_if" dhcpv6
+			if ! d6_is_running "$_wd_if"; then
+				d6_log "接口 $_wd_if IA_NA 地址仍在但 dhcp6c 未运行，拉起客户端"
+				"$CTL" start "$_wd_if" >/dev/null 2>&1
+			fi
+			fail=0
+			probe_ticks=0
+			idle_ticks=0
+			cooldown=0
+		elif [ "$mode" = "dhcpv6" ]; then
+			# B. 本会话曾拿到 IA_NA 但地址丢失：按该接口自身 cooldown 退避，绝不阻塞其它接口
+			if [ "$cooldown" -gt 0 ]; then
+				cooldown=$((cooldown - 1))
+			fi
+			if [ "$cooldown" -gt 0 ]; then
+				:
+			else
+				fail=$((fail + 1))
+				if [ "$fail" -ge 4 ] && [ "$ext_v6" -gt 0 ]; then
+					d6_log "接口 $_wd_if IA_NA 地址连续 $fail 次丢失且存在外部 IPv6（$ext_v6 个），转为 SLAAC 待命"
+					"$CTL" hold "$_wd_if" >/dev/null 2>&1
+					wd_set_mode "$_wd_if" slaac
+					cooldown=0
+				elif [ "$fail" -ge 6 ] && [ "$ext_v6" -eq 0 ]; then
+					d6_log "接口 $_wd_if IA_NA 地址连续 $fail 次丢失且无外部 IPv6，判定当前网络无 DHCPv6"
+					"$CTL" hold "$_wd_if" >/dev/null 2>&1
+					wd_set_mode "$_wd_if" no_iana
+					cooldown=0
+				else
+					d6_log "接口 $_wd_if 第 $fail 次恢复：期望地址已不在接口上，重启 dhcp6c"
+					"$CTL" restart "$_wd_if" >/dev/null 2>&1
+					# 保持 dhcpv6 会话态以便下一拍继续按 fail 计数退避重试
+					wd_set_mode "$_wd_if" dhcpv6
+					# 退避 1, 2, 4, 6 拍（5s, 10s, 20s, 30s）
+					case "$fail" in
+						1) cooldown=1 ;;
+						2) cooldown=2 ;;
+						3) cooldown=4 ;;
+						*) cooldown=6 ;;
+					esac
+				fi
+			fi
+		elif [ "$mode" = "slaac" ]; then
+			# C. 已确认网络走 SLAAC：外部全局地址消失时再恢复探测
+			if [ "$ext_v6" -eq 0 ]; then
+				d6_log "接口 $_wd_if 外部 IPv6 已消失，重新探测 DHCPv6"
+				wd_set_mode "$_wd_if" probing
+				probe_ticks=0
+			fi
+		elif [ "$mode" = "no_iana" ]; then
+			# D. 已确认当前网络无 IA_NA：安静待命，低频复探或等 SLAAC 出现
+			if [ "$ext_v6" -gt 0 ]; then
+				d6_log "接口 $_wd_if 检测到外部 IPv6（$ext_v6 个），切换为 SLAAC 待命"
+				wd_set_mode "$_wd_if" slaac
+				idle_ticks=0
+			else
+				idle_ticks=$((idle_ticks + 1))
+				if [ "$idle_ticks" -ge "$reprobe_none_ticks" ]; then
+					d6_log "接口 $_wd_if no_iana 待命已满 $((reprobe_none_ticks * interval)) 秒，重新探测 DHCPv6"
+					wd_set_mode "$_wd_if" probing
+					idle_ticks=0
+					probe_ticks=0
+				fi
+			fi
+		else
+			# E. probing 或未知初态
+			if ! d6_is_running "$_wd_if"; then
+				[ "$mode" != "probing" ] && wd_set_mode "$_wd_if" probing
+				"$CTL" start "$_wd_if" >/dev/null 2>&1
+				probe_ticks=0
+			else
+				probe_ticks=$((probe_ticks + 1))
+				if [ "$ext_v6" -gt 0 ] && [ "$probe_ticks" -ge "$probe_slaac_ticks" ]; then
+					d6_log "接口 $_wd_if 探测超时（${probe_ticks} 拍）且已有外部 IPv6（$ext_v6 个），转为 SLAAC 待命"
+					"$CTL" hold "$_wd_if" >/dev/null 2>&1
+					wd_set_mode "$_wd_if" slaac
+				elif [ "$ext_v6" -eq 0 ] && [ "$probe_ticks" -ge "$probe_none_ticks" ]; then
+					d6_log "接口 $_wd_if 探测超时（${probe_ticks} 拍）且无外部 IPv6，转为 no_iana 待命"
+					"$CTL" hold "$_wd_if" >/dev/null 2>&1
+					wd_set_mode "$_wd_if" no_iana
+				fi
+			fi
+		fi
+
+		wd_save_state "$_wd_if" "$fail" "$probe_ticks" "$idle_ticks" "$cooldown" "$idle_stopped"
+		wd_write_atomic "$DHCP6C_IFDIR/$_wd_if/link.sig" "$last_sig"
+	done
 
 	rotate_tick=$((rotate_tick + 1))
 	[ "$rotate_tick" -ge 720 ] && { rotate_tick=0; rotate_logs; }
 
-	# ── 状态机
-	mode=$(d6_net_mode 2>/dev/null)
-	ia=$(d6_ia_addr 2>/dev/null)
-	ext_v6=$(d6_count_external_v6 "$ifname" "$ia")
-
-	if [ -n "$ia" ] && d6_iface_has_any_ia "$ifname" "$ia"; then
-		# A. 本模块 IA_NA 地址仍在接口上
-		[ "$mode" != "dhcpv6" ] && wd_set_mode dhcpv6
-		if ! d6_is_running; then
-			d6_log "IA_NA 地址仍在接口但 dhcp6c 未运行，拉起客户端"
-			"$CTL" start >/dev/null 2>&1
-		fi
-		fail=0
-		probe_ticks=0
-		idle_ticks=0
-		sleep "$interval"
-	elif [ "$mode" = "dhcpv6" ]; then
-		# B. 本会话曾拿到 IA_NA 但地址丢失
-		fail=$((fail + 1))
-		if [ "$fail" -ge 4 ] && [ "$ext_v6" -gt 0 ]; then
-			d6_log "IA_NA 地址连续 $fail 次丢失且存在外部 IPv6（$ext_v6 个），转为 SLAAC 待命"
-			"$CTL" hold >/dev/null 2>&1
-			wd_set_mode slaac
-			sleep "$interval"
-		elif [ "$fail" -ge 6 ] && [ "$ext_v6" -eq 0 ]; then
-			d6_log "IA_NA 地址连续 $fail 次丢失且无外部 IPv6，判定当前网络无 DHCPv6"
-			"$CTL" hold >/dev/null 2>&1
-			wd_set_mode no_iana
-			sleep "$interval"
-		else
-			d6_log "第 $fail 次恢复：期望地址已不在 $ifname 上，重启 dhcp6c"
-			"$CTL" restart >/dev/null 2>&1
-
-			# 退避 5, 10, 20, 30（上限 30s）
-			wait=$backoff_base
-			_n=$fail
-			while [ "$_n" -gt 1 ] && [ "$wait" -lt "$backoff_cap" ]; do
-				wait=$((wait * 2))
-				_n=$((_n - 1))
-			done
-			[ "$wait" -gt "$backoff_cap" ] && wait=$backoff_cap
-			sleep "$wait"
-		fi
-	elif [ "$mode" = "slaac" ]; then
-		# C. 已确认网络走 SLAAC：外部全局地址消失时再恢复探测
-		if [ "$ext_v6" -eq 0 ]; then
-			d6_log "外部 IPv6 已消失，重新探测 DHCPv6"
-			wd_set_mode probing
-			probe_ticks=0
-		fi
-		sleep "$interval"
-	elif [ "$mode" = "no_iana" ]; then
-		# D. 已确认当前网络无 IA_NA：安静待命，低频复探或等 SLAAC 出现
-		if [ "$ext_v6" -gt 0 ]; then
-			d6_log "检测到外部 IPv6（$ext_v6 个），切换为 SLAAC 待命"
-			wd_set_mode slaac
-			idle_ticks=0
-		else
-			idle_ticks=$((idle_ticks + 1))
-			if [ "$idle_ticks" -ge "$reprobe_none_ticks" ]; then
-				d6_log "no_iana 待命已满 $((reprobe_none_ticks * interval)) 秒，重新探测 DHCPv6"
-				wd_set_mode probing
-				idle_ticks=0
-				probe_ticks=0
-			fi
-		fi
-		sleep "$interval"
-	else
-		# E. probing 或未知初态
-		if ! d6_is_running; then
-			[ "$mode" != "probing" ] && wd_set_mode probing
-			"$CTL" start >/dev/null 2>&1
-			probe_ticks=0
-		else
-			probe_ticks=$((probe_ticks + 1))
-			if [ "$ext_v6" -gt 0 ] && [ "$probe_ticks" -ge "$probe_slaac_ticks" ]; then
-				d6_log "探测超时（${probe_ticks} 拍）且已有外部 IPv6（$ext_v6 个），转为 SLAAC 待命"
-				"$CTL" hold >/dev/null 2>&1
-				wd_set_mode slaac
-			elif [ "$ext_v6" -eq 0 ] && [ "$probe_ticks" -ge "$probe_none_ticks" ]; then
-				d6_log "探测超时（${probe_ticks} 拍）且无外部 IPv6，转为 no_iana 待命"
-				"$CTL" hold >/dev/null 2>&1
-				wd_set_mode no_iana
-			fi
-		fi
-		sleep "$interval"
-	fi
+	sleep "$interval"
 done

@@ -132,6 +132,24 @@ atomic_write() {
 	return 0
 }
 
+IFDIR=""
+if [ -n "$IFNAME" ]; then
+	IFDIR="$STATE/if/$IFNAME"
+	mkdir -p "$IFDIR" 2>/dev/null
+fi
+
+# 写入按接口隔离的状态目录；wlan0 或未带 IFNAME 时顺带镜像到旧根路径以保持兼容
+write_state_file() {
+	_rel=$1
+	_val=$2
+	if [ -n "$IFDIR" ]; then
+		atomic_write "$IFDIR/$_rel" "$_val"
+	fi
+	if [ -z "$IFNAME" ] || [ "$IFNAME" = "wlan0" ]; then
+		atomic_write "$STATE/$_rel" "$_val"
+	fi
+}
+
 # 每次事件留一行，日志由 watchdog 负责轮转
 printf '%s REASON=%s IFNAME=%s NAINFO=%s DNS=%s\n' \
 	"$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" \
@@ -140,7 +158,7 @@ printf '%s REASON=%s IFNAME=%s NAINFO=%s DNS=%s\n' \
 
 # DNS 本期只记录不启用，先落盘留给 WebUI 之后用
 if [ -n "$new_domain_name_servers" ]; then
-	atomic_write "$STATE/dns.servers" "${new_domain_name_servers% }"
+	write_state_file "dns.servers" "${new_domain_name_servers% }"
 fi
 
 # RELEASE / EXIT 时不记录：那是在归还或退出，此时 NAINFO 里可能还带着地址，
@@ -162,9 +180,9 @@ case "$REASON" in
 				_texts="${_texts:+$_texts }$_one"
 			done
 			if [ -n "$_hexs" ]; then
-				atomic_write "$STATE/ia_na.addr" "$_hexs"
-				atomic_write "$STATE/ia_na.text" "$_texts"
-				atomic_write "$STATE/net.mode" "dhcpv6"
+				write_state_file "ia_na.addr" "$_hexs"
+				write_state_file "ia_na.text" "$_texts"
+				write_state_file "net.mode" "dhcpv6"
 			fi
 		fi
 		;;

@@ -46,22 +46,57 @@ fi
 if [ -r "$PREFIX/dhcp6c.conf" ]; then
 	ui_print "- 已存在 dhcp6c.conf，保留原文件不覆盖"
 else
-	# 挑无线接口：跳过 P2P/Aware/AP/虚拟接口，优先 operstate=up 的（wlan0 最优先）
+	# 挑默认接口：排除虚拟/蜂窝等辅助接口（ARPHRD_ETHER type=1），
+	# 优先 wlan0，其次首个 up 的候选接口，再兜底首个候选或 wlan0
 	ifname=
-	for d in /sys/class/net/*/wireless; do
+	_up=
+	_any=
+	_has_wlan0=0
+	for d in /sys/class/net/*; do
 		[ -e "$d" ] || continue
-		i=${d%/wireless}
-		i=${i##*/}
+		i=${d##*/}
 		case "$i" in
-			p2p*|wifi-aware*|aware*|nan*|ap[0-9]*|softap*|swlan*|dummy*) continue ;;
+			lo|dummy*|p2p*|wifi-aware*|aware*|nan*|ap[0-9]*|softap*|swlan*|erspan*|gretap*|ifb*|veth*|docker*|virbr*|br-*|tun*|tap*|wg*|ppp*|rmnet*|r_rmnet*|ccmni*|v4-*|clat*|miw_oem*)
+				continue
+				;;
 		esac
-		[ -n "$ifname" ] || ifname=$i
-		if [ "$(cat "/sys/class/net/$i/operstate" 2>/dev/null)" = up ]; then
-			ifname=$i
-			[ "$i" = "wlan0" ] && break
+		[ "$(cat "$d/type" 2>/dev/null)" = "1" ] || continue
+		if [ ! -e "$d/device" ]; then
+			case "$i" in
+				wlan*|eth*|usb*|rndis*|ncm*|en[opsx]*) : ;;
+				*) continue ;;
+			esac
+		fi
+		[ "$i" = "wlan0" ] && _has_wlan0=1
+		[ -n "$_any" ] || _any=$i
+		_op=$(cat "$d/operstate" 2>/dev/null)
+		_is_up=0
+		if [ "$_op" = "up" ]; then
+			_is_up=1
+		elif [ "$_op" = "unknown" ]; then
+			_flags=$(cat "$d/flags" 2>/dev/null)
+			_car=$(cat "$d/carrier" 2>/dev/null)
+			case "$_flags" in
+				*[13579bdfBDF]) [ "$_car" != "0" ] && _is_up=1 ;;
+			esac
+		fi
+		if [ "$_is_up" = 1 ]; then
+			if [ "$i" = "wlan0" ]; then
+				ifname=wlan0
+				break
+			fi
+			[ -n "$_up" ] || _up=$i
 		fi
 	done
-	[ -n "$ifname" ] || ifname=wlan0
+	if [ -z "$ifname" ]; then
+		if [ -n "$_up" ]; then
+			ifname=$_up
+		elif [ "$_has_wlan0" = 1 ]; then
+			ifname=wlan0
+		else
+			ifname=${_any:-wlan0}
+		fi
+	fi
 
 	if [ -r "$MODPATH/etc/dhcp6c.conf.in" ]; then
 		sed "s/__IFNAME__/$ifname/" "$MODPATH/etc/dhcp6c.conf.in" > "$PREFIX/dhcp6c.conf"

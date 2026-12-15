@@ -6,8 +6,9 @@
 为 Android 补齐 DHCPv6 有状态地址分配（IA_NA）的 KernelSU / Magisk 模块。
 
 Android 全版本都不实现 IA_NA（Google Issue 36949085，Won't Fix）。在只提供
-IA_NA、不做前缀委派（PD）的网络上，设备无法获得全局 IPv6 地址。本模块在无线
-接口上运行一个外部 `dhcp6c`，直接与服务器完成标准四步握手：
+IA_NA、不做前缀委派（PD）的网络上，设备无法获得全局 IPv6 地址。本模块在 Wi-Fi、
+以太网或 USB 网络接口（`wlan0`、`eth0`、`usb0`、`rndis0` 等）上运行外部 `dhcp6c`，
+直接与服务器完成标准四步握手：
 
 ```
 Solicit → Advertise → Request → Reply
@@ -20,14 +21,16 @@ Solicit → Advertise → Request → Reply
 
 ## 特性
 
+- 支持 Wi-Fi、以太网与 USB 网卡（`wlan*`、`eth*`、`usb*`、`rndis*`、`ncm*`、`en*`），自动忽略 P2P、热点、隧道及蜂窝虚拟接口
+- 多接口并发独立守护：单看门狗轮询全部活动接口，各接口按名称生成确定性 IAID、独立状态机与退避冷却，互不阻塞
 - 标准四步握手，取回 `/128` 有状态地址（支持多个 IA_NA 地址）
 - 地址稳定：DUID 与固定 IAID 落盘，重启后取回同一地址
 - 地址被外部清除后自动恢复；支持切网、断网待命与多网络状态收敛（`dhcpv6` / `slaac` / `no_iana` / `probing` / `idle`）
-- 仅提供 SLAAC 或无 DHCPv6 的网络自动挂起 `dhcp6c`，避免无谓重传与唤醒
+- 仅提供 SLAAC 或无 DHCPv6 的网络自动挂起对应接口的 `dhcp6c`，避免无谓重传与唤醒
 - 空载零唤醒：BPF 过滤器收窄到只放行 DHCPv6 帧
-- 开机自启；接口出现、链路切换、地址丢失、进程退出均自动收敛
-- 模块卡片实时显示当前状态（依据 `module.prop`，不依赖管理器专有接口）
-- WebUI 显示接口地址，并标出哪一个是本模块取得的（支持区分 DHCPv6 与系统 / SLAAC）
+- 开机自启；接口热插拔、链路切换、地址丢失、进程退出均自动收敛
+- 模块卡片实时显示汇总状态（依据 `module.prop`，不依赖管理器专有接口）
+- WebUI 与「操作」按钮展示全部活动接口状态与 IPv4/IPv6 地址，并按接口区分 `DHCPv6` 与系统 / `SLAAC`
 
 ## 环境要求
 
@@ -68,24 +71,24 @@ KernelSU 系的模块内容替换在下次开机才生效，安装后需要重�
 ```sh
 S=/data/adb/modules/dhcp6c-android/lib/dhcp6c-ctl.sh
 
-sh $S status     # key=value 运行状态
-sh $S start      # 清除暂停标志，确保 watchdog 在跑，并启动客户端
-sh $S pause      # 停止客户端并置暂停标志（watchdog 保留但待命）
-sh $S resume     # 等同 start
-sh $S restart    # 停掉后重新拉起
-sh $S ensure     # 只确保 watchdog 在跑
-sh $S hold       # 只停止客户端，不置暂停标志、不结束 watchdog（供 watchdog 内部使用）
-sh $S desc       # 刷新模块卡片上的状态短语
+sh $S status            # key=value 运行状态（含 IFACE_0..N 多接口明细）
+sh $S start [ifname]    # 清除暂停标志，确保 watchdog 在跑，并启动指定或全部接口客户端
+sh $S pause             # 停止全部客户端并置暂停标志（watchdog 保留但待命）
+sh $S resume [ifname]   # 等同 start
+sh $S restart [ifname]  # 停掉指定或全部接口后重新拉起
+sh $S ensure            # 只确保 watchdog 在跑
+sh $S hold [ifname]     # 只停止指定或全部接口客户端，不置暂停标志、不结束 watchdog
+sh $S desc              # 刷新模块卡片上的状态短语
 ```
 
-三个停止类子命令的差别：`hold` 只停客户端，watchdog 会把它重新拉起，因此仅用于
-watchdog 内部的暂时性状况；`pause` 额外写入暂停标志，watchdog 转为待命并停止拉起；
-`stop` 在 `pause` 基础上进一步结束 watchdog。
+三个停止类子命令的差别：`hold` 只停客户端，watchdog 会按状态机在需要时把它重新拉起，
+因此仅用于 watchdog 内部的暂时性状况；`pause` 额外写入暂停标志，watchdog 转为待命并停止拉起；
+`stop` 无参数时在 `pause` 基础上进一步结束 watchdog（带 `[ifname]` 时只停止该接口）。
 
 ## 配置
 
-生效的配置文件是 `/data/adb/dhcp6c/dhcp6c.conf`，由 `module/etc/dhcp6c.conf.in`
-在安装时生成，之后不会被模块更新覆盖。
+生效的主配置文件是 `/data/adb/dhcp6c/dhcp6c.conf`，由 `module/etc/dhcp6c.conf.in`
+在安装时生成，之后不会被模块更新覆盖：
 
 ```
 interface wlan0 {
@@ -97,6 +100,17 @@ interface wlan0 {
 id-assoc na {
 };
 ```
+
+多接口与自定义接口说明：
+
+- **自动接口发现**：未配置 `/data/adb/dhcp6c/state/ifname` 时，模块自动扫描 `/sys/class/net/*`
+  下的 `ARPHRD_ETHER`（`type=1`）物理/USB 接口（含 `wlan*`、`eth*`、`usb*`、`rndis*`、`ncm*`、`en*`），
+  自动排除虚拟与蜂窝辅助接口。
+- **手动指定接口**：写入 `/data/adb/dhcp6c/state/ifname` 可显式限定目标接口，支持空格或逗号分隔多个接口（例如 `wlan0 eth0` 或 `eth0`）。
+- **确定性 IAID 分配**：`wlan0` 固定使用 IAID `0`（直接沿用 `dhcp6c.conf`）；其他接口在
+  `state/if/<ifname>/dhcp6c.conf` 自动生成独立配置与确定性 IAID（`wlan<n>` 为 `10+n`，
+  `eth<n>` 为 `100+n`，`usb<n>` 为 `200+n`，`rndis<n>` 为 `300+n`，`ncm<n>` 为 `400+n`，
+  其余接口按接口名哈希映射至 `500..64499`），确保多接口并发时互不冲突且地址稳定。
 
 两处不能改动的地方：
 
@@ -173,17 +187,25 @@ sh build.sh --install               # 打包后用 adb + ksud 装到设备
 
 ```
 /data/adb/dhcp6c/
-├── dhcp6c.conf          # 生效的配置（安装时由模板生成，之后不被覆盖）
+├── dhcp6c.conf          # 主配置（安装时由模板生成，之后不被覆盖）
 ├── dhcp6c-script        # 回调脚本（每次安装覆盖，与模块版本保持一致）
 ├── dhcp6c_duid          # DUID，地址稳定的关键，不要删除
-├── dhcp6c.pid
+├── dhcp6c.pid           # 兼容旧版单接口 PID（按接口实例存放在 state/if/）
 ├── log/{dhcp6c,watchdog,script}.log
 └── state/
-    ├── dhcp6c.run.conf  # 接口名与配置不一致时生成的运行期适配副本
-    ├── ia_na.addr       # 最近一次取得的地址（32 位十六进制，空格分隔多地址）
-    ├── ia_na.text       # 同一地址的冒号写法
-    ├── ifname           # 目标接口（可选，未设置则自动探测）
-    ├── net.mode         # 网络探测状态（idle / probing / dhcpv6 / slaac / no_iana）
+    ├── ifname           # 目标接口列表（可选，支持空格分隔多接口，未设置则自动探测）
+    ├── if/<ifname>/     # 按接口隔离的运行期状态与专属配置
+    │   ├── dhcp6c.conf  # 接口专属配置（含确定性 IAID）
+    │   ├── dhcp6c.pid
+    │   ├── ia_na.addr   # 该接口取得的地址（32 位十六进制，空格分隔）
+    │   ├── ia_na.text   # 同一地址的冒号写法
+    │   ├── dns.servers  # 服务端下发的 DNS（只记录不启用）
+    │   ├── net.mode     # idle / probing / dhcpv6 / slaac / no_iana
+    │   ├── link.sig     # 链路变化指纹
+    │   └── wd.state     # 看门狗状态与退避计数器
+    ├── ia_na.addr       # 主/wlan0 兼容镜像
+    ├── ia_na.text       # 主/wlan0 兼容镜像
+    ├── net.mode         # 主/wlan0 兼容镜像
     ├── paused           # 存在即表示用户手动暂停
     └── watchdog.pid
 ```

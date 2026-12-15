@@ -229,47 +229,144 @@ const ICON_OFF = '<svg width="34" height="34" viewBox="0 0 34 34" fill="none">'
 /* 判定顺序刻意与 lib/common.sh 的 d6_status_short() 保持一致：
    先排除「本来就不该工作」的原因，最后才说工作结果。
    两处不一致的话，模块卡片上的简介和这个页面会各说各话。 */
-function renderStatus(st, addrs) {
-	const ifname = st.IFNAME || '';
-	const iaSet = new Set(
-		(st.IA_ADDR_HEX || '').toLowerCase().trim().split(/\s+/).filter(Boolean)
-	);
-	const mine = addrs.filter(a => a.ifname === ifname && a.v6);
-	const hasOwn = iaSet.size > 0 && mine.some(a => iaSet.has(hex32(a.addr)));
-	const hasExtGlobal = mine.some(a => a.scope === 'global' && !iaSet.has(hex32(a.addr)))
-		|| Number(st.EXT_GLOBAL6) > 0;
+function parseIfaces(st, addrs) {
+	const count = Number(st.IFACE_COUNT);
+	const list = [];
+	if (Number.isInteger(count) && count > 0) {
+		for (let i = 0; i < count; i++) {
+			const raw = st['IFACE_' + i];
+			if (!raw) continue;
+			const parts = raw.split('|');
+			const name = parts[0] || '';
+			if (!name) continue;
+			const iaSet = new Set(
+				(parts[9] || '').toLowerCase().trim().split(/\s+/).filter(Boolean)
+			);
+			const v6 = addrs.filter(a => a.ifname === name && a.v6);
+			const hasOwn = iaSet.size > 0 && v6.some(a => iaSet.has(hex32(a.addr)));
+			const extCount = Number(parts[7]) || 0;
+			const hasExtGlobal = v6.some(a => a.scope === 'global' && !iaSet.has(hex32(a.addr)))
+				|| extCount > 0;
+			list.push({
+				name,
+				kind: parts[1] || 'net',
+				up: parts[2] === '1',
+				running: parts[3] === '1',
+				pid: parts[4] || '',
+				mode: parts[5] || '',
+				global6: Number(parts[6]) || 0,
+				extGlobal6: extCount,
+				iaAddr: parts[8] || '',
+				iaSet,
+				hasOwn,
+				hasExtGlobal,
+			});
+		}
+	}
 
-	const running = st.RUNNING === '1';
+	if (!list.length && st.IFNAME) {
+		const name = st.IFNAME;
+		const iaSet = new Set(
+			(st.IA_ADDR_HEX || '').toLowerCase().trim().split(/\s+/).filter(Boolean)
+		);
+		const v6 = addrs.filter(a => a.ifname === name && a.v6);
+		const hasOwn = iaSet.size > 0 && v6.some(a => iaSet.has(hex32(a.addr)));
+		const extCount = Number(st.EXT_GLOBAL6) || 0;
+		const hasExtGlobal = v6.some(a => a.scope === 'global' && !iaSet.has(hex32(a.addr)))
+			|| extCount > 0;
+		list.push({
+			name,
+			kind: 'net',
+			up: st.IFACE_UP === '1',
+			running: st.RUNNING === '1',
+			pid: st.PID || '',
+			mode: st.NET_MODE || '',
+			global6: Number(st.GLOBAL6) || 0,
+			extGlobal6: extCount,
+			iaAddr: st.IA_ADDR || '',
+			iaSet,
+			hasOwn,
+			hasExtGlobal,
+		});
+	}
+
+	return list;
+}
+
+function ifaceModeLabel(f) {
+	if (f.hasOwn) return 'DHCPv6';
+	if (f.hasExtGlobal && (!f.running || f.mode === 'slaac')) return 'SLAAC';
+	if (f.running) return '探测中';
+	if (f.mode === 'no_iana') return '无 DHCPv6';
+	return '未运行';
+}
+
+function renderStatus(st, addrs, ifaces) {
 	const paused = st.PAUSED === '1';
 	const off = st.MODULE_OFF === '1';
-	const up = st.IFACE_UP === '1';
-	const mode = st.NET_MODE || '';
+	const upIfaces = ifaces.filter(f => f.up);
 
 	let kind, title, sub;
 	if (off) {
 		kind = 'off'; title = '已停用'; sub = '模块被停用或等待卸载';
 	} else if (paused) {
 		kind = 'warn'; title = '已暂停'; sub = '用户手动停止，看门狗不会拉起';
-	} else if (!up) {
-		kind = 'warn'; title = '未连接 Wi-Fi'; sub = (ifname || '无线接口') + ' 未就绪';
-	} else if (hasOwn) {
-		kind = 'ok';
-		title = '已获取 IPv6 地址';
-		sub = ifname + (hasExtGlobal ? ' · DHCPv6 + SLAAC' : ' · 运行中');
-	} else if (hasExtGlobal && (!running || mode === 'slaac')) {
-		kind = 'ok';
-		title = '已获取 IPv6 地址';
-		sub = ifname + ' · 系统 / SLAAC';
-	} else if (running) {
+	} else if (upIfaces.length === 0) {
 		kind = 'warn';
-		title = '正在获取 IPv6 地址';
-		sub = ifname + ' · 正在探测 DHCPv6';
-	} else if (mode === 'no_iana') {
-		kind = 'warn';
-		title = '当前网络无 DHCPv6';
-		sub = ifname + ' · 待命（切网自动重试）';
+		title = '未连接网络';
+		sub = ifaces.length ? (ifaces.map(f => f.name).join('、') + ' 未就绪') : '没有可用网络接口';
+	} else if (upIfaces.length === 1) {
+		const f = upIfaces[0];
+		if (f.hasOwn) {
+			kind = 'ok';
+			title = '已获取 IPv6 地址';
+			sub = f.name + (f.hasExtGlobal ? ' · DHCPv6 + SLAAC' : ' · 运行中');
+		} else if (f.hasExtGlobal && (!f.running || f.mode === 'slaac')) {
+			kind = 'ok';
+			title = '已获取 IPv6 地址';
+			sub = f.name + ' · 系统 / SLAAC';
+		} else if (f.running) {
+			kind = 'warn';
+			title = '正在获取 IPv6 地址';
+			sub = f.name + ' · 正在探测 DHCPv6';
+		} else if (f.mode === 'no_iana') {
+			kind = 'warn';
+			title = '当前网络无 DHCPv6';
+			sub = f.name + ' · 待命（切网自动重试）';
+		} else {
+			kind = 'off'; title = '客户端未运行'; sub = '点下面的「重启客户端」';
+		}
 	} else {
-		kind = 'off'; title = '客户端未运行'; sub = '点下面的「重启客户端」';
+		const dhcpCount = upIfaces.filter(f => f.hasOwn).length;
+		const slaacCount = upIfaces.filter(
+			f => !f.hasOwn && f.hasExtGlobal && (!f.running || f.mode === 'slaac')
+		).length;
+		const probingCount = upIfaces.filter(f => !f.hasOwn && f.running).length;
+		const noIanaCount = upIfaces.filter(
+			f => !f.hasOwn && !f.hasExtGlobal && !f.running && f.mode === 'no_iana'
+		).length;
+
+		sub = upIfaces.map(f => f.name + ' (' + ifaceModeLabel(f) + ')').join(' · ');
+
+		if (dhcpCount > 0) {
+			kind = 'ok';
+			title = '已获取 IPv6（' + dhcpCount + ' 接口）';
+		} else if (slaacCount === upIfaces.length) {
+			kind = 'ok';
+			title = '已获取 IPv6（SLAAC）';
+		} else if (probingCount > 0) {
+			kind = 'warn';
+			title = '正在获取 IPv6 地址';
+		} else if (slaacCount > 0) {
+			kind = 'ok';
+			title = '已获取 IPv6（SLAAC）';
+		} else if (noIanaCount === upIfaces.length) {
+			kind = 'warn';
+			title = '当前网络无 DHCPv6';
+		} else {
+			kind = 'off';
+			title = '客户端未运行';
+		}
 	}
 
 	el.statusCard.className = 'status-card is-' + kind;
@@ -277,7 +374,7 @@ function renderStatus(st, addrs) {
 	el.statusSub.textContent = sub;
 	el.statusIcon.innerHTML = kind === 'ok' ? ICON_OK : kind === 'warn' ? ICON_WARN : ICON_OFF;
 
-	return { ifname, running, paused, hasOwn, hasExtGlobal, iaSet, mode, v6: mine };
+	return { paused, upIfaces };
 }
 
 /* ── 渲染地址列表 ─────────────────────────────────────────────── */
@@ -292,20 +389,25 @@ function tag(text, own) {
 const SCOPE_LABEL = { global: '全局', link: '链路本地', host: '本机', nowhere: '未指定' };
 const scopeRank = s => (s === 'global' ? 0 : s === 'link' ? 1 : s === 'host' ? 2 : 3);
 
-function renderList(container, items, iaSet) {
+function renderList(container, items, iaMap, showIfaceTag) {
 	container.textContent = '';
 
 	if (!items.length) {
 		const d = document.createElement('div');
 		d.className = 'placeholder';
-		d.textContent = '接口上暂无此类地址';
+		d.textContent = '当前无此类地址';
 		container.appendChild(d);
 		return;
 	}
 
-	items.sort((a, b) => scopeRank(a.scope) - scopeRank(b.scope) || a.addr.localeCompare(b.addr));
+	items.sort((a, b) =>
+		scopeRank(a.scope) - scopeRank(b.scope)
+		|| a.ifname.localeCompare(b.ifname)
+		|| a.addr.localeCompare(b.addr)
+	);
 
 	for (const it of items) {
+		const iaSet = iaMap ? iaMap.get(it.ifname) : null;
 		const own = it.v6 && !!iaSet && iaSet.size > 0 && iaSet.has(hex32(it.addr));
 
 		const row = document.createElement('div');
@@ -318,6 +420,7 @@ function renderList(container, items, iaSet) {
 
 		const meta = document.createElement('div');
 		meta.className = 'row-meta';
+		if (showIfaceTag) meta.appendChild(tag(it.ifname));
 		meta.appendChild(tag('/' + it.plen));
 		meta.appendChild(tag(SCOPE_LABEL[it.scope] || it.scope));
 		if (it.temporary) meta.appendChild(tag('临时'));
@@ -367,26 +470,54 @@ async function load() {
 	const all = parseAddrs(rest[0]);
 	const prop = parseKV(rest[1]);
 
-	const view = renderStatus(st, all);
-	const ifname = view.ifname;
+	const ifaces = parseIfaces(st, all);
+	const view = renderStatus(st, all, ifaces);
+	const ifaceSet = new Set(ifaces.map(f => f.name));
+	const iaMap = new Map(ifaces.map(f => [f.name, f.iaSet]));
+	const showIfaceTag = ifaces.length > 1;
 
-	renderList(el.card6, all.filter(a => a.ifname === ifname && a.v6), view.iaSet);
-	renderList(el.card4, all.filter(a => a.ifname === ifname && !a.v6), null);
+	renderList(
+		el.card6,
+		all.filter(a => (ifaceSet.size ? ifaceSet.has(a.ifname) : a.ifname === st.IFNAME) && a.v6),
+		iaMap,
+		showIfaceTag
+	);
+	renderList(
+		el.card4,
+		all.filter(a => (ifaceSet.size ? ifaceSet.has(a.ifname) : a.ifname === st.IFNAME) && !a.v6),
+		null,
+		showIfaceTag
+	);
 
-	if (view.running && !view.hasOwn) {
-		el.footnote.textContent = view.hasExtGlobal
+	const upIfs = view.upIfaces;
+	const probingIfs = upIfs.filter(f => !f.hasOwn && f.running);
+	const noIanaIfs = upIfs.filter(f => !f.hasOwn && !f.hasExtGlobal && !f.running && f.mode === 'no_iana');
+	const slaacIfs = upIfs.filter(f => !f.hasOwn && f.hasExtGlobal && (!f.running || f.mode === 'slaac'));
+	const dhcpIfs = upIfs.filter(f => f.hasOwn);
+
+	if (upIfs.length === 1 && probingIfs.length === 1) {
+		el.footnote.textContent = probingIfs[0].hasExtGlobal
 			? '接口已通过系统 / SLAAC 获得全局 IPv6 地址，客户端仍在探测是否提供 DHCPv6（IA_NA）。'
 			: '还没有拿到全局 IPv6 地址。正在探测 DHCPv6（IA_NA），若当前网络不支持将自动转为待命。';
-	} else if (!view.hasOwn && view.hasExtGlobal) {
+	} else if (probingIfs.length > 0 || noIanaIfs.length > 0) {
+		const notes = [];
+		if (probingIfs.length > 0) {
+			notes.push(probingIfs.map(f => f.name).join('、') + ' 正在探测 DHCPv6（IA_NA），若不支持将自动转为待命。');
+		}
+		if (noIanaIfs.length > 0) {
+			notes.push(noIanaIfs.map(f => f.name).join('、') + ' 当前网络不提供 DHCPv6 有状态地址分配（IA_NA），已待命并在切网后自动重试。');
+		}
+		el.footnote.textContent = notes.join(' ');
+	} else if (dhcpIfs.length === 0 && slaacIfs.length > 0) {
 		el.footnote.textContent = '当前网络已通过系统 / SLAAC 获得全局 IPv6 地址，本模块已待命。';
-	} else if (!view.hasOwn && view.mode === 'no_iana') {
-		el.footnote.textContent = '当前网络不提供 DHCPv6 有状态地址分配（IA_NA），客户端已待命，切网后自动重试。';
 	} else {
 		el.footnote.textContent = '';
 	}
 
 	/* 设置面板里的只读信息 */
-	el.sIfname.textContent = ifname || '—';
+	el.sIfname.textContent = ifaces.length
+		? ifaces.map(f => f.name).join(', ')
+		: (st.IFNAME || '—');
 	el.sWatchdog.textContent = view.paused ? '已暂停'
 		: st.WATCHDOG === '1' ? '运行中' : '未运行';
 	if (prop.version) el.sVersion.textContent = prop.version;
